@@ -1,0 +1,103 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===== Hàm tiện ích =====
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users_registry/$(request.auth.uid)).data;
+    }
+    // Tài khoản đang hoạt động: có hồ sơ, chưa bị khóa, chưa bị xóa
+    function isActiveUser() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users_registry/$(request.auth.uid))
+        && profile().get('status', 'active') != 'locked'
+        && profile().get('deleted', false) != true;
+    }
+    function isAdmin() {
+      return isActiveUser() && profile().get('role', 'student') == 'admin';
+    }
+    function isCreatorOrAdmin() {
+      return isActiveUser() && profile().get('role', 'student') in ['admin', 'creator'];
+    }
+
+    // ===== Khóa Gemini: CHỈ Admin đọc/ghi trực tiếp. Học viên gọi AI qua Cloud Function. =====
+    match /system_secrets/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ===== Hồ sơ người dùng =====
+    match /users_registry/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && request.auth.uid == uid
+                    && request.resource.data.role == 'student'
+                    && request.resource.data.status == 'active'
+                    && request.resource.data.get('deleted', false) == false;
+      // Người dùng chỉ tự sửa được các trường thống kê đăng nhập; không sửa được role/status/deleted/resetOtp
+      allow update: if isAdmin()
+                    || (isSignedIn() && request.auth.uid == uid
+                        && resource.data.get('status', 'active') != 'locked'
+                        && resource.data.get('deleted', false) == false
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                             .hasOnly(['name', 'lastLogin', 'loginCount']));
+      allow delete: if isAdmin();
+    }
+
+    // ===== Dữ liệu cá nhân (môn học, lịch sử, cài đặt, kho đề) =====
+    match /users/{uid}/{document=**} {
+      allow read, write: if isActiveUser() && request.auth.uid == uid;
+      // Admin cần đọc/xóa dữ liệu con khi xóa tài khoản
+      allow read, delete: if isAdmin();
+    }
+
+    // ===== Kho đề dùng chung =====
+    match /shared_decks/{deckId} {
+      allow read: if isActiveUser();
+      allow create: if isCreatorOrAdmin()
+                    && request.resource.data.authorUid == request.auth.uid;
+      allow update: if isAdmin()
+                    || (isCreatorOrAdmin()
+                        && resource.data.authorUid == request.auth.uid
+                        && request.resource.data.authorUid == request.auth.uid);
+      allow delete: if isAdmin()
+                    || (isCreatorOrAdmin() && resource.data.authorUid == request.auth.uid);
+    }
+
+    // ===== Bài giao =====
+    match /assignments/{asgId} {
+      allow read: if isAdmin() || (isActiveUser() && request.auth.uid in resource.data.assignedTo);
+      allow create, update, delete: if isAdmin();
+
+      // Nội dung đề (KHÔNG chứa đáp án đúng hay lời giải)
+      match /content/{docId} {
+        allow read: if isAdmin()
+                    || (isActiveUser() && request.auth.uid in get(/databases/$(database)/documents/assignments/$(asgId)).data.assignedTo);
+        allow write: if isAdmin();
+      }
+
+      // Đáp án và lời giải: chỉ Admin (Cloud Function dùng quyền quản trị để chấm)
+      match /private/{docId} {
+        allow read, write: if isAdmin();
+      }
+
+      // Lượt làm bài: chỉ Cloud Function ghi
+      match /attempts/{attemptId} {
+        allow read: if isAdmin();
+        allow create, update: if false;
+        allow delete: if isAdmin();
+      }
+
+      // Kết quả nộp bài: chỉ Cloud Function ghi, học viên xem kết quả của chính mình
+      match /submissions/{uid} {
+        allow read: if isAdmin() || (isActiveUser() && request.auth.uid == uid);
+        allow create, update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+
+    // Mọi đường dẫn khác: từ chối (mặc định)
+  }
+}

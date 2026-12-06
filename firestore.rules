@@ -1,0 +1,78 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function userProfile() {
+      return get(/databases/$(database)/documents/users_registry/$(request.auth.uid)).data;
+    }
+    function isActiveUser() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users_registry/$(request.auth.uid))
+        && userProfile().status != 'locked';
+    }
+    function isAdmin() {
+      return isActiveUser() && userProfile().role == 'admin';
+    }
+    function isCreatorOrAdmin() {
+      return isActiveUser() && (userProfile().role == 'admin' || userProfile().role == 'creator');
+    }
+
+    // Kho Gemini API Key: chỉ tài khoản đang hoạt động mới được đọc, chỉ Admin mới được ghi
+    match /system_secrets/{docId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // Danh sách người dùng
+    match /users_registry/{uid} {
+      // Chỉ chính chủ hoặc Admin được đọc hồ sơ; chỉ Admin được liệt kê toàn bộ người dùng
+      allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && request.auth.uid == uid
+                    && request.resource.data.role == 'student'
+                    && request.resource.data.status == 'active';
+      allow update: if isAdmin()
+                    || (isSignedIn() && request.auth.uid == uid
+                        && request.resource.data.role == resource.data.role
+                        && request.resource.data.status == resource.data.status);
+      allow delete: if isAdmin();
+    }
+
+    // Dữ liệu cá nhân từng người dùng
+    match /users/{uid}/{document=**} {
+      allow read, write: if isSignedIn() && request.auth.uid == uid;
+      // Admin cần đọc/xóa dữ liệu con khi xóa tài khoản
+      allow read, delete: if isAdmin();
+    }
+
+    // Kho đề dùng chung
+    match /shared_decks/{deckId} {
+      allow read: if isActiveUser();
+      allow create, update: if isCreatorOrAdmin();
+      allow delete: if isAdmin() || (isCreatorOrAdmin() && resource.data.authorUid == request.auth.uid);
+    }
+
+    // Bài giao cho học viên
+    match /assignments/{asgId} {
+      allow read: if isAdmin() || (isActiveUser() && request.auth.uid in resource.data.assignedTo);
+      allow create, update, delete: if isAdmin();
+
+      match /content/{docId} {
+        allow read: if isAdmin() || (isActiveUser() && request.auth.uid in get(/databases/$(database)/documents/assignments/$(asgId)).data.assignedTo);
+        allow write: if isAdmin();
+      }
+      match /submissions/{uid} {
+        allow read: if isAdmin() || (isActiveUser() && request.auth.uid == uid);
+        allow write: if isAdmin() || (isActiveUser() && request.auth.uid == uid
+                                      && request.auth.uid in get(/databases/$(database)/documents/assignments/$(asgId)).data.assignedTo
+                                      && request.resource.data.uid == uid
+                                      && request.resource.data.score is number
+                                      && request.resource.data.score >= 0 && request.resource.data.score <= 10
+                                      && request.resource.data.bestScore is number
+                                      && request.resource.data.bestScore >= 0 && request.resource.data.bestScore <= 10);
+      }
+    }
+  }
+}
